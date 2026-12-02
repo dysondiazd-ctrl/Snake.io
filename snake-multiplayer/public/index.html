@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snake multiplayer</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0c0c14; }
+  canvas { display: block; touch-action: none; }
+  #hud { position: fixed; top: 12px; left: 14px; color: #fff; font: 600 16px system-ui, sans-serif;
+         text-shadow: 0 1px 3px #000; pointer-events: none; }
+  #board { position: fixed; top: 12px; right: 14px; min-width: 160px; color: #fff; font: 13px system-ui, sans-serif;
+           background: #0006; border-radius: 8px; padding: 8px 12px; pointer-events: none; }
+  #board h4 { margin: 0 0 4px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; opacity: .7; }
+  #board div { display: flex; justify-content: space-between; gap: 16px; }
+  #board .me { color: #ffd54a; font-weight: 700; }
+  #help { position: fixed; bottom: 12px; left: 14px; color: #fff8; font: 13px system-ui, sans-serif; pointer-events: none; }
+  #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column;
+          gap: 12px; color: #fff; font: 16px system-ui, sans-serif; background: #000a; }
+  #menu h1 { margin: 0; font-size: 32px; }
+  #menu #msg { min-height: 1.4em; opacity: .85; }
+  #menu input { font: 18px system-ui, sans-serif; padding: 10px 14px; border-radius: 8px; border: 0; width: 220px; text-align: center; }
+  #menu button { font: 600 18px system-ui, sans-serif; padding: 10px 28px; border-radius: 8px; border: 0; cursor: pointer;
+                 background: #ffd54a; color: #111; }
+  #menu button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="board"></div>
+<div id="help">Move the mouse to steer · hold mouse button or Space to boost</div>
+<div id="menu">
+  <h1>Snake</h1>
+  <div id="msg">Connecting…</div>
+  <input id="name" maxlength="16" placeholder="Your name" autocomplete="off">
+  <button id="play" disabled>Play</button>
+</div>
+
+<script>
+'use strict';
+
+// ============================================================================
+// This file only DRAWS the game and sends your mouse direction to the server.
+// All the real game rules live on the server (game.js), so nobody can cheat by
+// editing this page.
+// ============================================================================
+
+const INTERP_DELAY = 100;       // ms. We draw the world this far in the past so there are
+                                // always two snapshots to blend between (smooth motion).
+let worldRadius = 2500;
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+const boardEl = document.getElementById('board');
+const menu = document.getElementById('menu');
+const msgEl = document.getElementById('msg');
+const nameEl = document.getElementById('name');
+const playBtn = document.getElementById('play');
+
+// ============================================================================
+// 1. NETWORK
+// ============================================================================
+let ws = null;
+let myId = null;          // id of my snake (null while dead / in the menu)
+let myLen = 20;
+let snaps = [];           // recent snapshots from the server: { t: arrivalTime, snakes, food }
+let lastCam = { x: 0, y: 0 };
+
+try { nameEl.value = localStorage.getItem('snakeName') || ''; } catch (e) {}
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+
+  ws.onopen = () => { msgEl.textContent = 'Ready!'; playBtn.disabled = false; };
+
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.t === 'hello') {
+      worldRadius = m.worldRadius;
+    } else if (m.t === 'joined') {
+      myId = m.id;
+      snaps.length = 0;
+      sentAngle = null;
+      menu.style.display = 'none';
+    } else if (m.t === 's') {
+      snaps.push({ t: performance.now(), snakes: m.snakes, food: m.food });
+      if (snaps.length > 12) snaps.shift();
+      const me = m.snakes.find(s => s.id === myId);
+      if (me) myLen = me.l;
+      showBoard(m.board);
+    } else if (m.t === 'dead') {
+      myId = null;
+      msgEl.textContent = `You died — final length ${m.length}`;
+      playBtn.disabled = false;
+      menu.style.display = 'flex';
+    } else if (m.t === 'full') {
+      msgEl.textContent = 'Server is full, try again in a moment';
+      playBtn.disabled = false;
+    }
+  };
+
+  ws.onclose = () => {
+    myId = null;
+    msgEl.textContent = 'Disconnected from server. Reload the page to reconnect.';
+    playBtn.disabled = true;
+    menu.style.display = 'flex';
+  };
+}
+
+function play() {
+  if (!ws || ws.readyState !== 1) return;
+  const name = nameEl.value.trim();
+  try { localStorage.setItem('snakeName', name); } catch (e) {}
+  ws.send(JSON.stringify({ t: 'join', name }));
+  playBtn.disabled = true;
+}
+playBtn.addEventListener('click', play);
+nameEl.addEventListener('keydown', e => { if (e.key === 'Enter') play(); });
+
+function showBoard(rows) {
+  boardEl.textContent = '';
+  const h = document.createElement('h4'); h.textContent = 'Leaderboard'; boardEl.appendChild(h);
+  for (const [id, name, len] of rows) {
+    const row = document.createElement('div');
+    if (id === myId) row.className = 'me';
+    const a = document.createElement('span'); a.textContent = name;      // textContent = safe against HTML in names
+    const b = document.createElement('span'); b.textContent = len;
+    row.append(a, b);
+    boardEl.appendChild(row);
+  }
+}
+
+// ============================================================================
+// 2. INPUT
+// ============================================================================
+const input = { angle: 0, boost: false };
+let mouseX = 0, mouseY = 0;
+
+function wrapAngle(a) {
+  while (a >  Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function updateAim() {
+  // the camera keeps your head at the screen centre, so aim = direction from centre to pointer
+  input.angle = Math.atan2(mouseY - canvas.clientHeight / 2, mouseX - canvas.clientWidth / 2);
+}
+canvas.addEventListener('pointermove', e => { mouseX = e.clientX; mouseY = e.clientY; updateAim(); });
+canvas.addEventListener('pointerdown', e => { mouseX = e.clientX; mouseY = e.clientY; updateAim(); input.boost = true; });
+window.addEventListener('pointerup', () => { input.boost = false; });
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;               // let people type spaces in their name
+  if (e.code === 'Space') { input.boost = true; e.preventDefault(); }
+});
+window.addEventListener('keyup', e => { if (e.code === 'Space') input.boost = false; });
+
+// Send our input to the server ~30 times a second, but only when it changed.
+let sentAngle = null, sentBoost = false;
+setInterval(() => {
+  if (myId === null || !ws || ws.readyState !== 1) return;
+  const changed = sentAngle === null || Math.abs(wrapAngle(input.angle - sentAngle)) > 0.01 || input.boost !== sentBoost;
+  if (!changed) return;
+  ws.send(JSON.stringify({ t: 'input', a: +input.angle.toFixed(3), b: input.boost ? 1 : 0 }));
+  sentAngle = input.angle;
+  sentBoost = input.boost;
+}, 33);
+
+// ============================================================================
+// 3. SNAPSHOT INTERPOLATION
+//    Snapshots arrive ~20 times a second but we draw 60 times a second. To get
+//    smooth movement we blend between the two snapshots around (now - INTERP_DELAY).
+// ============================================================================
+function getFrame(renderTime) {
+  if (!snaps.length) return null;
+  while (snaps.length > 2 && snaps[1].t <= renderTime) snaps.shift();   // drop snapshots we've passed
+
+  const a = snaps[0], b = snaps[1];
+  if (!b) return { snakes: a.snakes, food: a.food };                     // only one snapshot so far
+
+  const alpha = Math.max(0, Math.min(1, (renderTime - a.t) / (b.t - a.t)));
+  const before = new Map();
+  for (const s of a.snakes) before.set(s.id, s);
+
+  const snakes = b.snakes.map(sb => {
+    const sa = before.get(sb.id);
+    if (!sa) return sb;                                                  // just came into view: no earlier position
+    const n = sb.p.length, m = sa.p.length;
+    const p = new Array(n);
+    for (let i = 0; i < n; i++) p[i] = i < m ? sa.p[i] + (sb.p[i] - sa.p[i]) * alpha : sb.p[i];
+    return {
+      id: sb.id, n: sb.n, h: sb.h, l: sb.l, p,
+      r: sa.r + (sb.r - sa.r) * alpha,
+      a: sa.a + wrapAngle(sb.a - sa.a) * alpha,
+    };
+  });
+  return { snakes, food: alpha < 0.5 ? a.food : b.food };
+}
+
+// ============================================================================
+// 4. RENDERING
+// ============================================================================
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width  = Math.floor(window.innerWidth  * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  canvas.style.width  = window.innerWidth  + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  updateAim();
+}
+window.addEventListener('resize', resize);
+
+function drawGrid(left, top, right, bottom) {
+  const size = 100;
+  ctx.strokeStyle = '#ffffff0d';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = Math.floor(left / size) * size; x < right; x += size) { ctx.moveTo(x, top); ctx.lineTo(x, bottom); }
+  for (let y = Math.floor(top / size) * size; y < bottom; y += size) { ctx.moveTo(left, y); ctx.lineTo(right, y); }
+  ctx.stroke();
+}
+
+function drawSnake(s) {
+  const p = s.p, r = s.r, count = p.length / 2;
+  for (let i = count - 1; i >= 0; i--) {                     // tail -> head so the head is on top
+    ctx.fillStyle = `hsl(${s.h}, 80%, ${45 + 10 * Math.sin(i * 0.5)}%)`;
+    ctx.beginPath();
+    ctx.arc(p[i * 2], p[i * 2 + 1], r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const hx = p[0], hy = p[1];
+  const fx = Math.cos(s.a), fy = Math.sin(s.a), px = -fy, py = fx;
+  for (const side of [-1, 1]) {
+    const ex = hx + fx * r * 0.35 + px * r * 0.5 * side;
+    const ey = hy + fy * r * 0.35 + py * r * 0.5 * side;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(ex, ey, r * 0.38, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#111';
+    ctx.beginPath(); ctx.arc(ex + fx * r * 0.14, ey + fy * r * 0.14, r * 0.18, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = '#fffc';
+  ctx.font = '600 14px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(s.n, hx, hy - r - 10);
+}
+
+function render(time) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const frame = getFrame(performance.now() - INTERP_DELAY);
+
+  ctx.fillStyle = '#07070d';
+  ctx.fillRect(0, 0, w, h);
+  if (!frame) return;
+
+  // camera follows my snake; if I'm dead it stays where I died (the server keeps sending that area)
+  const me = frame.snakes.find(s => s.id === myId);
+  if (me) { lastCam.x = me.p[0]; lastCam.y = me.p[1]; }
+  const zoom = Math.max(0.7, 1 - Math.min(myLen, 600) * 0.0005);     // the server sends ~1600px around you, so don't zoom out further
+
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.scale(zoom, zoom);
+  ctx.translate(-lastCam.x, -lastCam.y);
+
+  const left = lastCam.x - w / 2 / zoom, right = lastCam.x + w / 2 / zoom;
+  const top  = lastCam.y - h / 2 / zoom, bottom = lastCam.y + h / 2 / zoom;
+
+  // arena
+  ctx.fillStyle = '#14141f';
+  ctx.beginPath(); ctx.arc(0, 0, worldRadius, 0, Math.PI * 2); ctx.fill();
+  ctx.save(); ctx.clip(); drawGrid(left, top, right, bottom); ctx.restore();
+  ctx.strokeStyle = '#ff3b4d';
+  ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.arc(0, 0, worldRadius, 0, Math.PI * 2); ctx.stroke();
+
+  // food
+  for (const f of frame.food) {
+    const x = f[0], y = f[1], r = f[2], hue = f[3];
+    if (x < left - 20 || x > right + 20 || y < top - 20 || y > bottom + 20) continue;
+    const pulse = 1 + 0.12 * Math.sin(time * 0.004 + x);
+    ctx.fillStyle = `hsla(${hue}, 90%, 60%, 0.25)`;
+    ctx.beginPath(); ctx.arc(x, y, r * 1.9 * pulse, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = `hsl(${hue}, 90%, 62%)`;
+    ctx.beginPath(); ctx.arc(x, y, r * pulse, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // snakes: others first, me on top
+  for (const s of frame.snakes) if (s.id !== myId) drawSnake(s);
+  if (me) drawSnake(me);
+  ctx.restore();
+
+  hud.textContent = myId !== null ? `Length: ${myLen}` : '';
+}
+
+function frameLoop(now) {
+  render(now);
+  requestAnimationFrame(frameLoop);
+}
+
+resize();
+connect();
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
